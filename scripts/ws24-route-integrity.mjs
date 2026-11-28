@@ -31,13 +31,67 @@ function routeMatches(routePath, target) {
   return i === parts.length;
 }
 
-const routeSource = fs.readFileSync(routesFile, 'utf8');
+let routeSource;
+try {
+  routeSource = fs.readFileSync(routesFile, 'utf8');
+} catch (error) {
+  console.error(`Unable to read routes file ${routesFile}: ${error.message}`);
+  process.exit(2);
+}
 const routes = [];
-for (const match of routeSource.matchAll(/\bindex\s*\(\s*(['"])(.*?)\1\s*\)|\broute\s*\(\s*(['"])(.*?)\3\s*,\s*(['"])(.*?)\5\s*\)/gs)) {
-  const isIndex = match[2] !== undefined;
-  const routePath = isIndex ? '' : match[4];
-  const targetFile = isIndex ? match[2] : match[6];
-  routes.push({ path: `/${routePath}`.replace(/\/$/, '') || '/', file: targetFile });
+function stringArguments(source) {
+  const chunks = [];
+  let chunk = '';
+  let quote = null;
+  let depth = 0;
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i];
+    if (quote) {
+      chunk += char;
+      if (char === '\\') chunk += source[++i] ?? '';
+      else if (char === quote) quote = null;
+    } else if (char === '"' || char === "'" || char === '`') { quote = char; chunk += char; }
+    else if (char === '(' || char === '[' || char === '{') { depth++; chunk += char; }
+    else if (char === ')' || char === ']' || char === '}') { depth--; chunk += char; }
+    else if (char === ',' && depth === 0) { chunks.push(chunk); chunk = ''; }
+    else chunk += char;
+  }
+  chunks.push(chunk);
+  return chunks.map((part) => part.trim().match(/^(['"])(.*?)\1$/s)?.[2] ?? null);
+}
+function calls(source, name) {
+  const found = [];
+  const startPattern = new RegExp(`\\b${name}\\s*\\(`, 'g');
+  for (const match of source.matchAll(startPattern)) {
+    const start = match.index + match[0].length;
+    let depth = 1, quote = null, escaped = false;
+    for (let i = start; i < source.length; i++) {
+      const char = source[i];
+      if (quote) {
+        if (escaped) escaped = false;
+        else if (char === '\\') escaped = true;
+        else if (char === quote) quote = null;
+      } else if (char === '"' || char === "'" || char === '`') quote = char;
+      else if (char === '(') depth++;
+      else if (char === ')' && --depth === 0) { found.push({ index: match.index, end: i, args: source.slice(start, i) }); break; }
+    }
+  }
+  return found;
+}
+const routeCalls = calls(routeSource, 'route');
+for (const call of routeCalls) {
+  const args = stringArguments(call.args);
+  if (args.length < 2 || args[0] == null || args[1] == null) {
+    console.error(`Unable to parse route() call at app/routes.ts:${routeSource.slice(0, call.index).split('\n').length}`);
+    process.exit(2);
+  }
+  const parents = routeCalls.filter((parent) => parent.index < call.index && parent.end > call.index)
+    .map((parent) => stringArguments(parent.args)[0]).filter(Boolean);
+  const routePath = [...parents, args[0]].filter(Boolean).join('/');
+  routes.push({ path: `/${routePath}`.replace(/\/$/, '') || '/', file: args[1] });
+}
+for (const match of routeSource.matchAll(/\bindex\s*\(\s*(['"])(.*?)\1\s*\)/gs)) {
+  routes.push({ path: '/', file: match[2] });
 }
 
 const missing = routes.filter(({ file }) => !fs.existsSync(path.resolve(path.dirname(routesFile), file)));
@@ -47,12 +101,11 @@ const duplicates = [...byPath].filter(([, entries]) => entries.length > 1).map((
 
 const links = [];
 const patterns = [
-  /<Link\b[^>]*?\bto\s*=\s*(['"])([^'"\n]*)\1/gs,
-  /<Link\b[^>]*?\bto\s*=\s*\{?`([^`\n]*)`\}?/gs,
-  /\bhref\s*=\s*(['"])([^'"\n]*)\1/gs,
-  /\bhref\s*=\s*\{?`([^`\n]*)`\}?/gs,
-  /\bnavigate\s*\(\s*(['"])([^'"\n]*)\1/gs,
-  /\bnavigate\s*\(\s*`([^`\n]*)`/gs,
+  /<(?:Link|NavLink|a)\b/g,
+  /\b(?:navigate|redirect)\s*\(\s*(['"])([^'"\n]*)\1/g,
+  /\b(?:navigate|redirect)\s*\(\s*`([^`\n]*)`/g,
+  /\blink\s*:\s*(['"])([^'"\n]*)\1/g,
+  /\blink\s*:\s*`([^`\n]*)`/g,
 ];
 const sourceFiles = option('--source', null) ? walk(sourceDir) : walk(root);
 for (const file of sourceFiles) {
@@ -60,10 +113,29 @@ for (const file of sourceFiles) {
   for (const regex of patterns) {
     regex.lastIndex = 0;
     for (const match of source.matchAll(regex)) {
-      const value = match[2] ?? match[1];
-      if (!value.startsWith('/') || value.startsWith('//')) continue;
-      const pathname = value.replace(/\$\{[^}]+\}/g, 'dynamic-segment').split(/[?#]/, 1)[0].replace(/\/$/, '') || '/';
-      links.push({ file: path.relative(root, file), line: source.slice(0, match.index).split('\n').length, path: pathname });
+      const candidates = [];
+      if (regex === patterns[0]) {
+        let end = match.index + match[0].length, braces = 0, quote = null, escaped = false;
+        for (; end < source.length; end++) {
+          const char = source[end];
+          if (quote) {
+            if (escaped) escaped = false;
+            else if (char === '\\') escaped = true;
+            else if (char === quote) quote = null;
+          } else if (char === '"' || char === "'" || char === '`') quote = char;
+          else if (char === '{') braces++;
+          else if (char === '}') braces--;
+          else if (char === '>' && braces === 0) break;
+        }
+        const tag = source.slice(match.index, end + 1);
+        for (const attr of tag.matchAll(/\b(?:to|href)\s*=\s*(?:\{\s*)?(['"])(.*?)\1\s*\}?/gs)) candidates.push({ value: attr[2], offset: attr.index });
+        for (const attr of tag.matchAll(/\b(?:to|href)\s*=\s*\{\s*`([^`\n]*)`\s*\}/g)) candidates.push({ value: attr[1], offset: attr.index });
+      } else candidates.push({ value: match[2] ?? match[1], offset: 0 });
+      for (const { value } of candidates) {
+        if (!value.startsWith('/') || value.startsWith('//')) continue;
+        const pathname = value.replace(/\$\{[^}]+\}/g, 'dynamic-segment').split(/[?#]/, 1)[0].replace(/\/$/, '') || '/';
+        links.push({ file: path.relative(root, file), line: source.slice(0, match.index).split('\n').length, path: pathname });
+      }
     }
   }
 }
